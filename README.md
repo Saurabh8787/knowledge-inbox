@@ -1,152 +1,112 @@
 # Knowledge Inbox
 
-A minimal RAG app: save notes and URLs, ask questions over them, get answers
-grounded in and cited to your own saved content.
+This is my submission for the Turium AI take-home — a small app for saving notes/URLs and asking questions over them using RAG (retrieval-augmented generation).
 
-- **Backend:** Node + Express, SQLite (`better-sqlite3`), Google Gemini API (free tier — embeddings + chat)
-- **Frontend:** React (Vite) + Tailwind
+Stack: Node/Express on the backend, SQLite for storage, React + Tailwind on the frontend, and Google Gemini for embeddings and answering questions.
 
-## Quick start
+## Why Gemini and not OpenAI
 
-### 1. Get a free Gemini API key
+The brief says "OpenAI or equivalent," so I went with Gemini since it has a genuinely free tier (no card needed) and it's plenty capable for this. Everything else about the design would work the same with OpenAI if you swapped the two service files — I kept that swap easy on purpose.
 
-Go to [aistudio.google.com/apikey](https://aistudio.google.com/apikey), sign in with a Google
-account, and click "Create API key." No credit card required. The free tier
-covers this project comfortably (roughly 250 chat requests/day on
-`gemini-2.5-flash`, plus a generous embedding quota — see
-[ai.google.dev/gemini-api/docs/pricing](https://ai.google.dev/gemini-api/docs/pricing) for current limits).
+## Running it locally
 
-### 2. Backend
+You'll need Node 20 or newer. If you're on an older version you'll hit a `File is not defined` error on boot — that's a dependency issue, not a bug in my code, easiest fix is `nvm install 20 && nvm use 20`.
 
-```bash
+Get a free API key from https://aistudio.google.com/apikey — takes about 30 seconds, just sign in with Google and hit "Create API key."
+
+Backend:
+
 cd backend
 npm install
 cp .env.example .env
-# edit .env and set GEMINI_API_KEY=AIza...
-npm start          # or: npm run dev  (auto-restarts on change)
-```
 
-Runs on `http://localhost:4000`. Check `GET /health` to confirm it's up.
+paste your key into GEMINI_API_KEY=
 
-### 3. Frontend
+npm start
 
-```bash
+Should be running on port 4000. Hit `/health` to check.
+
+Frontend:
+
 cd frontend
 npm install
-cp .env.example .env   # defaults to http://localhost:4000, edit if needed
+cp .env.example .env
 npm run dev
-```
 
-Open the printed local URL (typically `http://localhost:5173`).
+Opens on 5173 by default, already pointed at the backend.
 
-## API
+## What's in here
 
-| Method | Path      | Body                                | Notes |
-|--------|-----------|--------------------------------------|-------|
-| POST   | `/ingest` | `{ type: "note", content }` or `{ type: "url", source }` | Chunks, embeds, and stores the item. Returns `201` with `{ id, title, chunkCount }`. |
-| GET    | `/items`  | –                                    | Lists saved items with metadata (no raw content, to keep the payload light). |
-| POST   | `/query`  | `{ question, topK? }`                | Retrieves top-K relevant chunks and returns `{ answer, sources }`. |
+backend/src/
+routes/ - just the HTTP stuff, request in, response out
+services/ - the actual logic: chunking, embeddings, search, calling the LLM, fetching URLs
+db/ - SQLite setup
+middleware/ - error handling + request validation
+utils/ - logger, custom error types
 
-All errors return `{ error: { code, message, details? } }` with a matching HTTP status
-(`400` validation, `404` not found, `502` upstream/Gemini/fetch failure, `500` unexpected).
+frontend/src/
+components/ - AddItemForm, ItemsList, QueryPanel, AnswerDisplay
+hooks/ - useItems
+api/ - fetch wrapper for talking to the backend
 
-## How it works
 
-```
-POST /ingest (note or URL)
-    │
-    ├─ URL? → fetch page server-side → strip script/style/nav → extract text
-    │
-    ├─ chunk text (paragraph-aware sliding window, ~800 chars, 120 char overlap)
-    ├─ embed each chunk (Gemini `gemini-embedding-001`, truncated to 768 dims)
-    └─ persist chunks + embeddings in SQLite, push into in-memory vector index
+I kept routes and services separate on purpose — routes only deal with request/response shape, all the real logic lives in services so it's testable without spinning up Express.
 
-POST /query { question }
-    │
-    ├─ embed the question
-    ├─ cosine-similarity search the in-memory index → top-K chunks
-    ├─ pass question + numbered chunks to the LLM (Gemini `gemini-2.5-flash`) with a
-    │  prompt that requires inline [n] citations and forbids outside knowledge
-    └─ return { answer, sources: [{ ref, title, source, snippet, score, ... }] }
-```
+## The three endpoints
 
-## Tradeoff notes
+`POST /ingest` — takes `{ type: "note", content }` or `{ type: "url", source }`. Chunks it, embeds it, saves it. Returns the new item's id and how many chunks it got split into.
 
-### Chunking approach
-Paragraph-aware sliding window: paragraphs are packed into ~800-character
-chunks (short ones merged, long ones split), with a ~120-character overlap
-between consecutive chunks. This is simple and deterministic, avoids cutting
-sentences mid-thought where possible, and keeps chunks small enough for
-precise retrieval while big enough to carry real context. Character length
-(not token count) is used as the unit — good enough at this scale, and it
-avoids a tokenizer dependency. A production system would likely move to
-token-based sizing (to match the embedding/LLM context budget exactly) and
-consider semantic/structural chunking (headings, sentence boundaries via an
-NLP splitter) for long-form or structured content.
+`GET /items` — lists what you've saved, just metadata (not the full text, keeps the response small).
 
-### Vector store choice
-Embeddings are persisted in SQLite (source of truth, survives restarts) and
-loaded into a plain JS array for cosine-similarity search at query time.
-For a single-user app with a few thousand chunks, a linear scan is fast
-(low milliseconds) and needs zero extra infrastructure. It intentionally
-does **not** scale past roughly tens of thousands of vectors, or beyond a
-single process — see below.
+`POST /query` — takes a question, returns an answer plus the sources it used.
 
-### What breaks at scale
-- **In-memory linear scan** — O(n) per query and rebuilt fully on process
-  start. Beyond ~50-100k chunks, or multiple server instances, this needs
-  an actual ANN index (e.g. `pgvector` with an HNSW/IVFFlat index, or a
-  managed vector DB like Pinecone/Qdrant).
-- **Single SQLite file** — fine for one writer; will not survive multiple
-  app instances behind a load balancer, and offers no built-in replication.
-- **Full index rebuild on boot** (`loadAllChunksWithEmbeddings`) — becomes
-  a slow, memory-heavy startup step as the corpus grows.
-- **Synchronous ingest request** — `POST /ingest` embeds inline and the
-  client waits for it. Large URLs or many chunks make this slow; at scale
-  this becomes a background job (queue + worker) with the endpoint
-  returning `202 Accepted` and a status to poll.
-- **No auth / single-user** — every item and query is global. Multi-user
-  needs auth, per-user scoping of items/chunks, and query-time filtering.
-- **No rate limiting** on Gemini API calls — a burst of ingests or queries can
-  hit rate limits or run up cost with no backpressure. This also matters
-  sooner than usual here: the free Gemini tier caps daily/per-minute
-  requests (see [pricing docs](https://ai.google.dev/gemini-api/docs/pricing)
-  for current numbers), so heavy testing or real multi-user traffic will hit
-  `429`s well before the app itself becomes the bottleneck. A paid Gemini
-  key or a self-hosted model (Ollama) removes that ceiling.
+Errors all come back in the same shape (`{ error: { code, message } }`) with the status code you'd expect — 400 for bad input, 404 for wrong routes, 502 if Gemini or a URL fetch fails, 500 for anything unexpected.
 
-### Production changes
-- Move ingestion to a background queue (e.g. BullMQ/SQS) so `POST /ingest`
-  returns immediately and large pages don't block the request.
-- Swap the in-memory index for `pgvector` (or similar) once corpus size or
-  multi-instance deployment demands it; keep the same `vectorStore`
-  interface (`search`, `add`, `load`) so the rest of the app doesn't change.
-- Add auth (even a simple API key or session) and scope all
-  items/chunks/queries by user.
-- Add retries/backoff around Gemini API calls, and a circuit breaker if the
-  embedding/chat API is degraded.
-- Stream the LLM answer to the client (SSE) instead of waiting for the
-  full completion, for better perceived latency.
-- Tighten the URL fetcher's SSRF guardrails (block private/internal IP
-  ranges, re-validate after redirects, cap redirect count) before exposing
-  it to untrusted input.
-- Add request-level rate limiting and payload size limits per client.
+## How the RAG part actually works
 
-### Debuggability
-- Structured JSON logging via `pino` (`pino-http` per-request logs with a
-  request id), pretty-printed in development.
-- All thrown errors funnel through one `errorHandler` middleware, so every
-  response has a consistent `{ error: { code, message } }` shape and a
-  correct HTTP status (`400` invalid input, `404` unknown route, `502`
-  upstream failure, `500` unexpected).
-- Input validation (Zod) rejects bad requests before they reach any
-  service code, with field-level error details.
+When you save something:
+1. If it's a URL, fetch the page server-side and strip out scripts/nav/footer junk, just keep the text
+2. Split it into chunks — I went with paragraph-aware chunking, roughly 800 characters each with some overlap between them so I'm not slicing a sentence in half at a chunk boundary
+3. Send the chunks to Gemini to get embeddings
+4. Save the chunks + their embeddings in SQLite, and also keep them in memory for fast search
 
-### Code quality
-- Clear separation of concerns: `routes/` (HTTP shape) → `services/`
-  (business logic: chunking, embeddings, vector search, LLM, URL fetch,
-  ingestion/query orchestration) → `db/` (persistence). No file mixes HTTP
-  handling with business logic.
-- Each service module has one job and is independently testable.
-- Shared concerns (validation, async error handling, error classes) are
-  centralized instead of repeated per-route.
+When you ask a question:
+1. Embed the question the same way
+2. Compare it against everything in memory using cosine similarity, grab the top matches
+3. Hand those chunks + your question to Gemini, telling it to only use what's in the chunks and to cite which one it's pulling from
+4. Send back the answer along with the actual source snippets so you can check it
+
+## Some of the calls I made, and why
+
+**Chunking by characters instead of tokens** — simpler, no tokenizer dependency, and close enough for this use case. If I were doing this for real I'd probably switch to token-based sizing so it lines up exactly with the model's context window.
+
+**Keeping the vector search in memory instead of using a real vector DB** — for one user with a few thousand chunks, just looping through and comparing embeddings is fast enough (we're talking milliseconds) and it means zero extra infrastructure to run. This obviously doesn't hold up once you're past tens of thousands of chunks or running more than one server — at that point you'd want something like pgvector or a dedicated vector database. I structured the vector store as its own module specifically so swapping it out later wouldn't touch anything else.
+
+**SQLite as the source of truth** — the in-memory stuff is really just a cache that gets rebuilt from SQLite on startup. So a restart doesn't lose your data, but it does mean startup time grows with how much you've saved. Fine for a demo, not fine forever.
+
+**Ingest is synchronous right now** — you send a URL, the server fetches it, chunks it, embeds it, and only then responds. For a big page that's a couple seconds of waiting. In a real version I'd move this to a background job and have the endpoint just kick off the work and return right away.
+
+**No auth, single user** — wasn't in scope for this, but obviously the first thing to add if this became a real multi-user product.
+
+**No rate limiting on my end** — Gemini's free tier already caps you, so if you hammer it you'll get a 429 back, and it'll show up in this app as a 502. Not elegant, but predictable.
+
+## If I were actually shipping this
+
+- Background queue for ingestion instead of doing it inline
+- Swap in-memory search for pgvector once the data gets big
+- Add real auth and scope everything per-user
+- Stream the answer back instead of making people wait for the whole response
+- Tighten up the URL fetcher — right now it blocks localhost but a real deployment needs more careful SSRF protection than that
+- Add retries around the Gemini calls since they can flake occasionally
+
+## Debugging / logs
+
+Using pino for logging, so every request gets logged with a request id, and it's readable in dev (pretty-printed) vs structured JSON in prod. All errors go through one error-handling middleware so I'm not repeating try/catch logic everywhere, and every response has a consistent shape whether it succeeded or failed.
+
+## If something breaks
+
+**"File is not defined"** — you're on an old Node version, see above.
+
+**404 saying a Gemini model "is no longer available"** — Google retires model names pretty often. I pointed the config at `gemini-flash-latest` instead of a specific dated model so this shouldn't happen, but if you've overridden `CHAT_MODEL` in your `.env`, just remove that line.
+
+**429 from Gemini** — you've hit the free tier limit, just wait a bit or check your usage at aistudio.google.com.
